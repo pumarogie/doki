@@ -1,6 +1,6 @@
 # veraPDF ships as platform-independent jars plus a shell launcher; copy them from the official image.
 # 1.30.2
-FROM --platform=linux/amd64 verapdf/cli@sha256:d5ee329657cf9bc4b2400392dd54c7d0a0ce9980ff6fa2da5590eebeec007cdb AS verapdf
+FROM --platform=linux/amd64 verapdf/cli@sha256:33c75662a7e35b4984b1debb67b6be92aaa7831137d3b78f555f67662f8e2733 AS verapdf
 
 FROM python:3.13-slim-bookworm AS runtime
 ENV PYTHONUNBUFFERED=1 \
