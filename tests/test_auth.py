@@ -110,3 +110,53 @@ def test_no_double_burst_across_a_minute_boundary(client, key_for):
                         WHERE api_key_id = (SELECT id FROM api_key WHERE prefix = %s)""", (prefix,))
     allowed += sum(client.get("/_test/pdfa", headers=headers).status_code == 200 for _ in range(4))
     assert allowed == 4
+
+
+def test_concurrent_first_requests_share_one_bucket(key_for, org_id):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from doki.auth import _take_token
+
+    key_for("pdfa", rate_per_minute=1)
+    with db.connect() as conn:
+        key_id = db.one(conn, "SELECT id FROM api_key WHERE organization_id = %s", (org_id,))["id"]
+    ready = Barrier(4, timeout=10)
+
+    def request():
+        with db.connect() as conn:
+            ready.wait()
+            return _take_token(conn, key_id, 1)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = [executor.submit(request) for _ in range(4)]
+        assert sum(f.result() is None for f in futures) == 1
+
+
+def test_monthly_usage_is_atomic_and_scoped(client, key_for, org_id):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from doki.auth import QuotaExceeded, charge
+
+    headers = key_for("pdfa", monthly_pages=5)
+    with db.connect() as conn:
+        key_id = db.one(conn, "SELECT id FROM api_key WHERE organization_id = %s", (org_id,))["id"]
+        conn.execute(
+            """INSERT INTO usage_event (api_key_id, product, operation, page_count, created_at)
+               VALUES (%s, 'pdfa', 'probe', 5, now() - interval '2 months')""",
+            (key_id,),
+        )
+
+    def bill(_):
+        try:
+            charge(key_id, "pdfa", "probe", 1)
+            return True
+        except QuotaExceeded:
+            return False
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        assert sum(executor.map(bill, range(12))) == 5
+    assert client.get("/_test/pdfa", headers=key_for("pdfa")).status_code == 200
+    assert client.get("/v1/usage", headers=headers).json()["usage"] == [
+        {"product": "pdfa", "operation": "probe", "calls": 6, "pages": 8}
+    ]

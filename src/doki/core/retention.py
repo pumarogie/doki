@@ -28,6 +28,9 @@ def purge(retention_days: int = RETENTION_DAYS, usage_months: int = USAGE_RETENT
                RETURNING f.sha256""",
             (retention_days,),
         )]
+        conn.execute(
+            "DELETE FROM monthly_usage WHERE month_start < date_trunc('month', now() AT TIME ZONE 'UTC')::date"
+        )
         usage = conn.execute(
             "DELETE FROM usage_event WHERE created_at < date_trunc('month', now()) - make_interval(months => %s)",
             (usage_months,),

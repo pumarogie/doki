@@ -48,10 +48,17 @@ def enqueue(api_key_id: int, product: str, operation: str, params: dict, input_f
 
 def claim() -> dict | None:
     with connect() as conn:
-        # Requeue jobs whose worker died mid-run.
-        conn.execute(
-            f"UPDATE job SET status = 'queued', started_at = NULL WHERE status = 'running' AND started_at < now() - interval '{STALE_AFTER}'"
-        )
+        # Reclaim one abandoned attempt without locking the entire stale backlog.
+        stale = conn.execute(
+            """UPDATE job SET started_at = now(), attempts = attempts + 1
+               WHERE id = (SELECT id FROM job WHERE status = 'running'
+                           AND started_at < now() - %s::interval
+                           ORDER BY started_at FOR UPDATE SKIP LOCKED LIMIT 1)
+               RETURNING id, api_key_id, product, operation, params, input_file_id, attempts""",
+            (STALE_AFTER,),
+        ).fetchone()
+        if stale:
+            return stale
         return conn.execute(
             """UPDATE job SET status = 'running', started_at = now(), attempts = attempts + 1
                WHERE id = (SELECT id FROM job WHERE status = 'queued' AND run_after <= now()
@@ -60,29 +67,35 @@ def claim() -> dict | None:
         ).fetchone()
 
 
-def finish(job_id: int, result: dict, output_file_id: int | None = None) -> None:
+def _complete(job: dict, *, result: dict | None = None, error: str | None = None) -> str:
+    """Only the current attempt may publish a result and queue its deliveries."""
+    from doki import webhooks
+
+    status = "failed" if error is not None else "done"
+    output = result.pop("output_file_id", None) if result is not None else None
     with connect() as conn:
-        conn.execute(
-            """UPDATE job SET status = 'done', result = %s, output_file_id = %s, error = NULL, finished_at = now()
-               WHERE id = %s""",
-            (Jsonb(result), output_file_id, job_id),
-        )
+        row = conn.execute(
+            """UPDATE job SET status = %s, result = %s, output_file_id = %s, error = %s, finished_at = now()
+               WHERE id = %s AND status = 'running' AND attempts = %s
+               RETURNING id, api_key_id, product, operation, status, error, output_file_id""",
+            (status, Jsonb(result) if result is not None else None, output, error, job["id"], job["attempts"]),
+        ).fetchone()
+        if row is None:
+            return "superseded"
+        if row["product"] != "webhooks":
+            webhooks.emit(conn, row)
+    return status
 
 
-def fail(job: dict, message: str, permanent: bool) -> None:
+def _retry(job: dict) -> str:
     with connect() as conn:
-        if permanent or job["attempts"] >= _max_attempts(job):
-            conn.execute(
-                "UPDATE job SET status = 'failed', error = %s, finished_at = now() WHERE id = %s",
-                (message, job["id"]),
-            )
-        else:
-            conn.execute(
-                """UPDATE job SET status = 'queued', started_at = NULL,
-                          run_after = now() + make_interval(secs => least(30 * power(2, attempts - 1), 3600))
-                   WHERE id = %s""",
-                (job["id"],),
-            )
+        updated = conn.execute(
+            """UPDATE job SET status = 'queued', started_at = NULL,
+                      run_after = now() + make_interval(secs => least(30 * power(2, attempts - 1), 3600))
+               WHERE id = %s AND status = 'running' AND attempts = %s""",
+            (job["id"], job["attempts"]),
+        ).rowcount
+    return "retry" if updated else "superseded"
 
 
 def run_once() -> bool:
@@ -93,39 +106,29 @@ def run_once() -> bool:
     fn = HANDLERS.get((job["product"], job["operation"]))
     token = logs.request_id.set(f"job-{job['id']}")
     started = time.perf_counter()
-    outcome = "done"
+    outcome = "error"
     try:
         if fn is None:
             raise PermanentError("unsupported operation")
         result = fn(job)
     except PermanentError as e:
-        outcome = "failed"
-        fail(job, str(e), permanent=True)
+        outcome = _complete(job, error=str(e))
     except Exception:
-        outcome = "retry" if job["attempts"] < _max_attempts(job) else "failed"
         # Details go to logs only; clients see a generic message.
         log.exception("job %s failed (attempt %s)", job["id"], job["attempts"])
-        fail(job, "processing failed", permanent=False)
+        if job["attempts"] < _max_attempts(job):
+            outcome = _retry(job)
+        else:
+            outcome = _complete(job, error="processing failed")
     else:
-        finish(job["id"], result, output_file_id=result.pop("output_file_id", None))
+        outcome = _complete(job, result=result)
     finally:
-        if outcome != "retry" and job["product"] != "webhooks":
-            _notify(job, outcome)
         from doki.observability import JOB_SECONDS, JOBS
 
         JOBS.labels(job["product"], job["operation"], outcome).inc()
         JOB_SECONDS.labels(job["product"], job["operation"]).observe(time.perf_counter() - started)
         logs.request_id.reset(token)
     return True
-
-
-def _notify(job: dict, outcome: str) -> None:
-    from doki import webhooks
-
-    try:
-        webhooks.emit(job, outcome)
-    except Exception:  # a webhook problem must never break job bookkeeping
-        log.exception("could not queue webhooks for job %s", job["id"])
 
 
 def get(job_id: int, organization_id: int) -> dict | None:

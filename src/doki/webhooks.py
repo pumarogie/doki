@@ -15,6 +15,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from doki.auth import Principal, any_key
@@ -76,27 +77,22 @@ def delete(endpoint_id: int, principal: Principal = Depends(any_key)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "webhook endpoint not found")
 
 
-def emit(job: dict, outcome: str) -> None:
-    """Queue one delivery per endpoint of the job's organization."""
-    with connect() as conn:
-        row = one(
-            conn,
-            """SELECT j.id, j.product, j.operation, j.status, j.error, j.output_file_id, j.finished_at,
-                      k.organization_id
-               FROM job j JOIN api_key k ON k.id = j.api_key_id WHERE j.id = %s""",
-            (job["id"],),
-        )
-        endpoints = conn.execute("SELECT id FROM webhook_endpoint WHERE organization_id = %s",
-                                 (row["organization_id"],)).fetchall()
+def emit(conn, row: dict) -> None:
+    """Queue all deliveries in the transaction that finishes the source job."""
     event = {
         "id": f"evt_{pysecrets.token_hex(12)}",
-        "type": "job.succeeded" if outcome == "done" else "job.failed",
+        "type": "job.succeeded" if row["status"] == "done" else "job.failed",
         "created": int(time.time()),
         "data": {"job_id": row["id"], "product": row["product"], "operation": row["operation"],
                  "status": row["status"], "error": row["error"], "output_file_id": row["output_file_id"]},
     }
-    for endpoint in endpoints:
-        jobs.enqueue(job["api_key_id"], "webhooks", "deliver", {"endpoint_id": endpoint["id"], "event": event})
+    conn.execute(
+        """INSERT INTO job (api_key_id, product, operation, params)
+           SELECT k.id, 'webhooks', 'deliver', jsonb_build_object('endpoint_id', e.id, 'event', %s::jsonb)
+           FROM api_key k JOIN webhook_endpoint e ON e.organization_id = k.organization_id
+           WHERE k.id = %s""",
+        (Jsonb(event), row["api_key_id"]),
+    )
 
 
 def sign(secret: str, timestamp: int, body: bytes) -> str:

@@ -56,6 +56,28 @@ uv run python -m doki.worker             # jobs + schedules
 Database roles: migrations run as `doki_owner`; the app connects as `doki_app` (DML only).
 See `docker/initdb.sh` for the grants.
 
+## Scaling and upgrades
+
+Run migrations once as the owner before starting updated API and worker processes. Migration
+`010_monthly_usage.sql` groups the current UTC month's usage by key, product and operation.
+It blocks usage inserts during the backfill, so schedule a quiet window on large installations.
+The insert trigger keeps totals in the same transaction as each charge, including charges from
+older processes. Treat usage events as append-only. Correcting current-month rows manually
+requires rebuilding the affected totals. Retention removes prior months from the summary only.
+
+API and worker replicas need the same PostgreSQL database, blob storage and `DOKI_SECRET_KEY`.
+Use shared storage across hosts. Each worker processes one job at a time. Monitor
+`doki_jobs_queued` and `doki_job_seconds` as you add workers. Budget database connections and
+rendering processes per replica.
+
+Workers can reclaim a job after ten minutes. Only its current attempt can update the result
+and queue webhook deliveries. External work such as sending email can still repeat after
+a timeout or crash. Deduplicate webhook retries by `Doki-Event-Id`.
+
+POSTs with an `Idempotency-Key` buffer the request for hashing. The body limit is twice
+`MAX_UPLOAD_BYTES` plus 1 MiB for multipart overhead (101 MiB by default). Larger requests
+return 413. Individual file limits still apply.
+
 ## Extraction quality
 
 `doki eval-extract --cases 50` renders 50 synthetic German/English invoices (varied layouts, date and
@@ -64,6 +86,12 @@ The default mock provider only checks the harness; set `LLM_PROVIDER=claude` for
 gate with `--min-accuracy 0.95`.
 
 ## CI
+
+Use a disposable test database. The test session drops and recreates its public schema.
+Set `TEST_MINIO_IMAGE` to an available MinIO image if the default test image is inaccessible.
+Set `TEST_SFTP_IMAGE` to a native build of `atmoz/sftp` on ARM hosts where the default
+image is unavailable. Build it from the upstream repository with
+`docker build -f Dockerfile-alpine -t doki-test-sftp:local .` and set `TEST_SFTP_IMAGE=doki-test-sftp:local`.
 
 `.github/workflows/ci.yml` runs ruff + pyright, then builds `docker build --target test` (the runtime image plus
 dev dependencies and tests) and runs pytest against a Postgres service prepared by `docker/initdb.sh`

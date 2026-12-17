@@ -1,3 +1,4 @@
+import os
 import shutil
 import socket
 import subprocess
@@ -173,8 +174,9 @@ def sftp_server():
         pytest.skip("needs docker")
     port = _free_port()
     name = f"doki-sftp-{uuid.uuid4().hex[:8]}"
+    image = os.environ.get("TEST_SFTP_IMAGE", "atmoz/sftp:alpine")
     subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:22",
-                    "atmoz/sftp:alpine", "user:pass:::upload"], check=True, capture_output=True)
+                    image, "user:pass:::upload"], check=True, capture_output=True)
     try:
         host_key = ""
         for _ in range(60):

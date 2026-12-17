@@ -62,7 +62,8 @@ def test_old_finished_job_goes_then_its_file(client, key_for, org_id):
         key_id = one(conn, "SELECT id FROM api_key ORDER BY id DESC LIMIT 1")["id"]
     fid = storage.put(org_id, b"%PDF-job-input", "d.pdf", "application/pdf")
     job_id = jobs.enqueue(key_id, "extract", "noop", {}, input_file_id=fid)
-    jobs.fail({"id": job_id, "attempts": 99}, "x", permanent=True)
+    with connect() as conn:
+        conn.execute("UPDATE job SET status = 'failed', finished_at = now() WHERE id = %s", (job_id,))
     _age("file", "created_at", fid, 40)
 
     _age("job", "finished_at", job_id, 5)  # job still recent -> file must stay

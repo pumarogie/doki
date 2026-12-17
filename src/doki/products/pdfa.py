@@ -1,7 +1,6 @@
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 
 from doki.auth import Principal, record_usage, require_product
@@ -14,11 +13,11 @@ guard = require_product("pdfa")
 
 
 @router.post("/convert", response_class=Response, responses={200: {"content": {"application/pdf": {}}}})
-async def convert(file: UploadFile, level: Literal["2b", "3b"] = Form("2b"), principal: Principal = Depends(guard)):
-    pdf = await read_pdf(file)
+def convert(file: UploadFile, level: Literal["2b", "3b"] = Form("2b"), principal: Principal = Depends(guard)):
+    pdf, _ = read_pdf(file)
     try:
-        out = await run_in_threadpool(pdfa.convert, pdf, level)
-        out = await run_in_threadpool(watermark.stamp, out)
+        out = pdfa.convert(pdf, level)
+        out = watermark.stamp(out)
     except ToolError:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "could not convert this PDF")
     record_usage(principal, "pdfa", "convert", page_count(out))
@@ -26,11 +25,11 @@ async def convert(file: UploadFile, level: Literal["2b", "3b"] = Form("2b"), pri
 
 
 @router.post("/validate")
-async def validate(file: UploadFile, flavour: Literal["auto", "1b", "2b", "3b"] = Form("auto"), principal: Principal = Depends(guard)):
-    pdf = await read_pdf(file)
+def validate(file: UploadFile, flavour: Literal["auto", "1b", "2b", "3b"] = Form("auto"), principal: Principal = Depends(guard)):
+    pdf, pages = read_pdf(file)
     try:
-        report = await run_in_threadpool(pdfa.validate, pdf, None if flavour == "auto" else flavour)
+        report = pdfa.validate(pdf, None if flavour == "auto" else flavour)
     except ToolError:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "could not validate this PDF")
-    record_usage(principal, "pdfa", "validate", page_count(pdf))
+    record_usage(principal, "pdfa", "validate", pages)
     return report

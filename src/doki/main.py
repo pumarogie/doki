@@ -72,9 +72,9 @@ def get_file(file_id: int, principal: Principal = Depends(any_key)):
 def usage(principal: Principal = Depends(any_key)):
     with db.connect() as conn:
         rows = conn.execute(
-            """SELECT u.product, u.operation, count(*) AS calls, sum(u.page_count) AS pages
-               FROM usage_event u JOIN api_key k ON k.id = u.api_key_id
-               WHERE k.organization_id = %s AND u.created_at >= date_trunc('month', now())
+            """SELECT u.product, u.operation, sum(u.calls)::bigint AS calls, sum(u.pages)::bigint AS pages
+               FROM monthly_usage u JOIN api_key k ON k.id = u.api_key_id
+               WHERE k.organization_id = %s AND u.month_start = date_trunc('month', now() AT TIME ZONE 'UTC')::date
                GROUP BY u.product, u.operation ORDER BY u.product, u.operation""",
             (principal.organization_id,),
         ).fetchall()

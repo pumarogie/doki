@@ -8,7 +8,7 @@ from doki.core import extract as engine
 from doki.core import jobs, llm, storage
 from doki.core.jobs import PermanentError
 from doki.db import connect, one
-from doki.uploads import page_count, read_pdf
+from doki.uploads import read_pdf
 
 log = logging.getLogger(__name__)
 
@@ -21,7 +21,7 @@ MAX_CUSTOM_FIELDS = 50
 
 
 @router.post("", status_code=status.HTTP_202_ACCEPTED)
-async def submit(
+def submit(
     file: UploadFile,
     schema: str = Form("invoice", description="invoice | delivery_note | contract | custom"),
     fields: str | None = Form(None, description='custom only: JSON object {"field_name": "description"}'),
@@ -29,10 +29,9 @@ async def submit(
     principal: Principal = Depends(guard),
 ):
     field_map = _fields(schema, fields)
-    pdf = await read_pdf(file)
+    pdf, pages = read_pdf(file)
     if len(pdf) > MAX_PDF_BYTES:
         raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "PDF too large for extraction (max 32 MB)")
-    pages = page_count(pdf)
     if pages > MAX_PAGES:
         raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, f"PDF has too many pages (max {MAX_PAGES})")
     check_quota(principal, pages)

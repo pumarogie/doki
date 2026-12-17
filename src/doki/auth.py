@@ -82,25 +82,29 @@ def _principal(creds: HTTPAuthorizationCredentials | None = Depends(bearer)) -> 
 def _take_token(conn, api_key_id: int, rate_per_minute: int) -> int | None:
     """GCRA token bucket: `rate_per_minute` requests per minute, bursts of up to `rate_per_minute`.
 
-    Returns None when the request is allowed, else the seconds to wait. One atomic statement per request.
+    Decide against the locked row even when two requests create the first bucket together.
     """
+    params = {"rate": rate_per_minute, "key": api_key_id}
+    accepted = conn.execute(
+        """INSERT INTO rate_limit_state AS bucket (api_key_id, tat)
+           VALUES (%(key)s, now() + make_interval(secs => 60.0 / %(rate)s))
+           ON CONFLICT (api_key_id) DO UPDATE
+           SET tat = greatest(bucket.tat, now()) + make_interval(secs => 60.0 / %(rate)s)
+           WHERE bucket.tat + make_interval(secs => 60.0 / %(rate)s) <= now() + interval '1 minute'
+           RETURNING tat""",
+        params,
+    ).fetchone()
+    if accepted:
+        return None
+    # The rejected upsert still holds the row lock until this transaction ends.
     row = one(
         conn,
-        """WITH params AS (SELECT make_interval(secs => 60.0 / %(rate)s) AS emission,
-                                  interval '60 seconds' AS burst),
-           cur AS (SELECT greatest(coalesce((SELECT tat FROM rate_limit_state WHERE api_key_id = %(key)s
-                                             FOR UPDATE), now()), now()) AS tat),
-           decision AS (SELECT cur.tat + params.emission AS new_tat,
-                               cur.tat + params.emission - now() <= params.burst AS allowed,
-                               cur.tat + params.emission - params.burst - now() AS wait
-                        FROM cur, params),
-           upsert AS (INSERT INTO rate_limit_state (api_key_id, tat)
-                      SELECT %(key)s, new_tat FROM decision WHERE allowed
-                      ON CONFLICT (api_key_id) DO UPDATE SET tat = excluded.tat)
-           SELECT allowed, ceil(extract(epoch FROM wait))::int AS retry_after FROM decision""",
-        {"rate": rate_per_minute, "key": api_key_id},
+        """SELECT ceil(extract(epoch FROM
+                  tat + make_interval(secs => 60.0 / %(rate)s) - interval '1 minute' - now()))::int AS wait
+           FROM rate_limit_state WHERE api_key_id = %(key)s""",
+        params,
     )
-    return None if row["allowed"] else max(1, row["retry_after"])
+    return max(1, row["wait"])
 
 
 def require_product(product: str):
@@ -120,8 +124,8 @@ any_key = _principal
 def pages_used_this_month(conn, api_key_id: int) -> int:
     return one(
         conn,
-        """SELECT coalesce(sum(page_count), 0)::int AS pages FROM usage_event
-           WHERE api_key_id = %s AND created_at >= date_trunc('month', now())""",
+        """SELECT coalesce(sum(pages), 0)::bigint AS pages FROM monthly_usage
+           WHERE api_key_id = %s AND month_start = date_trunc('month', now() AT TIME ZONE 'UTC')::date""",
         (api_key_id,),
     )["pages"]
 

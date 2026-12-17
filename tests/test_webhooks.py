@@ -179,14 +179,49 @@ def _patient(job):
 
 
 def test_retry_backoff_is_capped_at_an_hour(key_for):
-    from doki.core.jobs import fail
-
     key_for("render")
     job_id = jobs.enqueue(_key_id(), "test", "patient", {})
     with connect() as conn:
-        conn.execute("UPDATE job SET attempts = 10 WHERE id = %s", (job_id,))  # uncapped: 30s * 2^9 = 4h16m
-    fail({"id": job_id, "attempts": 10, "product": "test", "operation": "patient"}, "x", permanent=False)
+        conn.execute("UPDATE job SET attempts = 9 WHERE id = %s", (job_id,))  # uncapped: 30s * 2^9 = 4h16m
+    assert jobs.run_once()
     with connect() as conn:
         row = one(conn, "SELECT status, extract(epoch FROM run_after - now())::int AS s FROM job WHERE id = %s", (job_id,))
         conn.execute("DELETE FROM job WHERE id = %s", (job_id,))
     assert row["status"] == "queued" and 3500 <= row["s"] <= 3600
+
+
+def test_reclaimed_attempt_cannot_publish_or_retry(client, key_for, receiver):
+    headers = key_for("render")
+    for path in ("/a", "/b"):
+        assert client.post("/v1/webhooks", headers=headers, json={"url": receiver.url + path}).status_code == 201
+    job_id = jobs.enqueue(_key_id(), "test", "ok", {})
+    old = jobs.claim()
+    assert old and old["id"] == job_id
+    with connect() as conn:
+        conn.execute("UPDATE job SET started_at = now() - interval '1 hour' WHERE id = %s", (job_id,))
+    current = jobs.claim()
+    assert current and current["id"] == job_id and current["attempts"] == 2
+    assert jobs._retry(old) == "superseded"
+    assert jobs._complete(old, error="late failure") == "superseded"
+    assert jobs._complete(current, result={"winner": 2}) == "done"
+    assert jobs._complete(old, result={"winner": 1}) == "superseded"
+    _run_all()
+    assert client.get(f"/v1/jobs/{job_id}", headers=headers).json()["result"] == {"winner": 2}
+    assert sorted(r["path"] for r in receiver.requests) == ["/hook/a", "/hook/b"]
+    assert len({r["headers"]["Doki-Event-Id"] for r in receiver.requests}) == 1
+
+
+def test_delivery_enqueue_and_completion_roll_back_together(key_for, monkeypatch):
+    key_for("render")
+    job_id = jobs.enqueue(_key_id(), "test", "ok", {})
+
+    def unavailable(conn, row):
+        raise RuntimeError("queue unavailable")
+
+    monkeypatch.setattr(webhooks, "emit", unavailable)
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        jobs.run_once()
+    with connect() as conn:
+        row = one(conn, "SELECT status, finished_at FROM job WHERE id = %s", (job_id,))
+        assert row == {"status": "running", "finished_at": None}
+        conn.execute("DELETE FROM job WHERE id = %s", (job_id,))

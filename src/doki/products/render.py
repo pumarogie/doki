@@ -2,7 +2,6 @@ import json
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from psycopg.errors import ForeignKeyViolation, UniqueViolation
 from pydantic import BaseModel, Field, StringConstraints
@@ -41,15 +40,15 @@ class RenderIn(BaseModel):
 
 
 @router.post("/render", response_class=Response, responses={200: {"content": {"application/pdf": {}}}})
-async def render(body: RenderIn, principal: Principal = Depends(guard)):
+def render(body: RenderIn, principal: Principal = Depends(guard)):
     engine_name, source = _resolve(body, principal)
     if len(json.dumps(body.data)) > MAX_DATA_BYTES:
         raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "data too large")
     if body.pdfa and engine_name != "typst":
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "pdfa output is only supported for typst templates")
     try:
-        pdf = await run_in_threadpool(engine.render, engine_name, source, body.data, body.pdfa)
-        pdf = await run_in_threadpool(watermark.stamp, pdf)
+        pdf = engine.render(engine_name, source, body.data, body.pdfa)
+        pdf = watermark.stamp(pdf)
     except engine.TemplateError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, {"template_error": str(e)[:2000]})
     except ToolError:

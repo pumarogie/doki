@@ -109,3 +109,15 @@ def test_fingerprint_ignores_multipart_boundary():
     b = fingerprint(scope, b"multipart/form-data; boundary=bbb", b"--bbb\r\nx\r\n--bbb--")
     c = fingerprint(scope, b"multipart/form-data; boundary=bbb", b"--bbb\r\ny\r\n--bbb--")
     assert a == b != c
+
+
+def test_oversized_stream_stops_before_claiming_key(client, key_for, monkeypatch):
+    from dataclasses import replace
+
+    from doki import idempotency
+
+    monkeypatch.setattr(idempotency, "settings", replace(idempotency.settings, max_upload_bytes=10))
+    headers = {**key_for("render"), "Idempotency-Key": "stream-limit"}
+    r = client.post("/v1/render", headers=headers, content=iter([b"x" * 1024**2, b"x" * 21]))
+    assert r.status_code == 413
+    assert client.post("/v1/render", headers=headers, json=BODY).status_code == 200

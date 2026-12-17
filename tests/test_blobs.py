@@ -1,4 +1,5 @@
 import hashlib
+import os
 import shutil
 import socket
 import subprocess
@@ -22,9 +23,10 @@ def minio(monkeypatch_module):
         pytest.skip("needs docker")
     port = _free_port()
     name = f"doki-minio-{uuid.uuid4().hex[:8]}"
+    image = os.environ.get("TEST_MINIO_IMAGE", "quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z")
     subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "-p", f"127.0.0.1:{port}:9000",
                     "-e", "MINIO_ROOT_USER=testkey", "-e", "MINIO_ROOT_PASSWORD=testsecret123",
-                    "quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z", "server", "/data"], check=True, capture_output=True)
+                    image, "server", "/data"], check=True, capture_output=True)
     monkeypatch_module.setenv("AWS_ACCESS_KEY_ID", "testkey")
     monkeypatch_module.setenv("AWS_SECRET_ACCESS_KEY", "testsecret123")
     monkeypatch_module.setenv("AWS_DEFAULT_REGION", "us-east-1")

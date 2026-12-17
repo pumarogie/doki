@@ -6,7 +6,10 @@ the same request replays the stored response without doing (or billing) the work
 import hashlib
 import json
 
+from fastapi.concurrency import run_in_threadpool
+
 from doki.auth import hash_key
+from doki.config import settings
 from doki.core import storage
 from doki.db import connect, one
 
@@ -33,19 +36,19 @@ class IdempotencyMiddleware:
             await self._respond(send, *_json(422, {"error": "idempotency_key_too_long"}))
             return
 
-        with connect() as conn:
-            owner = conn.execute(
-                "SELECT id, organization_id FROM api_key WHERE key_hash = %s AND revoked_at IS NULL",
-                (hash_key(auth[7:].strip()),),
-            ).fetchone()
+        owner = await run_in_threadpool(_owner, auth[7:].strip())
         if owner is None:  # let auth produce the 401
             await self.app(scope, receive, send)
             return
 
-        body = await _read_body(receive)
-        request_hash = fingerprint(scope, headers.get(b"content-type", b""), body)
+        # ZUGFeRD accepts two uploads. Allow another MiB for multipart framing and fields.
+        body = await _read_body(receive, 2 * settings.max_upload_bytes + 1024 * 1024)
+        if body is None:
+            await self._respond(send, *_json(413, {"error": "request_too_large"}))
+            return
+        request_hash = await run_in_threadpool(fingerprint, scope, headers.get(b"content-type", b""), body)
 
-        state = _claim(owner["id"], key, request_hash)
+        state = await run_in_threadpool(_claim, owner["id"], key, request_hash)
         if state == "mismatch":
             await self._respond(send, *_json(422, {"error": "idempotency_key_reused",
                                                     "message": "this key was used with a different request"}))
@@ -55,7 +58,7 @@ class IdempotencyMiddleware:
                                                     "message": "a request with this key is still running"}))
             return
         if isinstance(state, dict):
-            found = storage.get(state["response_file_id"], owner["organization_id"])
+            found = await run_in_threadpool(storage.get, state["response_file_id"], owner["organization_id"])
             data = found[1] if found else b""
             await self._respond(send, state["status_code"], data, state["content_type"] or "application/octet-stream",
                                 replayed=True)
@@ -77,7 +80,7 @@ class IdempotencyMiddleware:
         try:
             await self.app(scope, replay_receive, capture_send)
         finally:
-            _finish(owner, key, captured)
+            await run_in_threadpool(_finish, owner, key, captured)
 
     @staticmethod
     async def _respond(send, status: int, body: bytes, content_type: str, replayed: bool = False) -> None:
@@ -100,13 +103,24 @@ def fingerprint(scope, content_type: bytes, body: bytes) -> str:
     return digest.hexdigest()
 
 
-async def _read_body(receive) -> bytes:
-    chunks = []
+def _owner(key: str) -> dict | None:
+    with connect() as conn:
+        return conn.execute(
+            "SELECT id, organization_id FROM api_key WHERE key_hash = %s AND revoked_at IS NULL",
+            (hash_key(key),),
+        ).fetchone()
+
+
+async def _read_body(receive, limit: int) -> bytes | None:
+    chunks = bytearray()
     while True:
         message = await receive()
-        chunks.append(message.get("body", b""))
+        chunk = message.get("body", b"")
+        if len(chunks) + len(chunk) > limit:
+            return None
+        chunks.extend(chunk)
         if not message.get("more_body"):
-            return b"".join(chunks)
+            return bytes(chunks)
 
 
 def _claim(api_key_id: int, key: str, request_hash: str) -> str | dict | None:
@@ -139,8 +153,8 @@ def _claim(api_key_id: int, key: str, request_hash: str) -> str | dict | None:
 
 def _finish(owner: dict, key: str, captured: dict) -> None:
     status = captured["status"]
-    with connect() as conn:
-        if status >= 500 or status == 429:
+    if status >= 500 or status == 429:
+        with connect() as conn:
             # Retryable failures must not be replayed: release the key.
             conn.execute("DELETE FROM idempotency_key WHERE api_key_id = %s AND key = %s", (owner["id"], key))
             return
