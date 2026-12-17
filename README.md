@@ -1,126 +1,206 @@
-# doki
+# Doki
 
-One document engine, several PDF products behind one API key system:
+Doki is a self-hosted HTTP API for generating, validating, and reading business documents.
+Render a PDF from a template, check whether it meets PDF/A requirements, or extract invoice
+fields with confidence scores and source pages. A background worker also runs scheduled
+reports and delivers them by email or SFTP.
 
-| Product | Routes |
-|---|---|
-| `pdfa` | `POST /v1/pdfa/convert` (PDF/A-2b/3b), `POST /v1/pdfa/validate` (veraPDF) |
-| `einvoice` | `POST /v1/einvoice/validate` (XRechnung/EN16931 via KoSIT; XML or ZUGFeRD PDF), `POST /v1/einvoice/zugferd` |
-| `render` | `POST /v1/render` (Typst or HTML + JSON data), `/v1/templates` CRUD |
-| `extract` | `POST /v1/extract` → job; fields with `value`, `confidence`, `source_page`, `uncertain_fields` |
-| `reports` | `/v1/schedules` CRUD, `POST /v1/schedules/{id}/run`; cron + timezone, email or pinned-key SFTP delivery |
+[Quickstart](#quickstart) · [API reference](#api-reference) · [Development](#development) · [Architecture](docs/architecture.md) · [Extraction evaluations](evals/README.md)
 
-Shared: `GET /v1/jobs/{id}`, `GET /v1/files/{id}`, `GET /v1/usage`. Keys are scoped per product and carry
-limits: requests per minute (429 + `Retry-After`) and an optional monthly page quota (402).
+## Quickstart
+
+You need Docker Compose, OpenSSL, curl, and a POSIX shell. The examples create their own
+invoice and use the local mock extractor. No Anthropic API key is required.
+
+### 1. Start Doki
+
+Run these commands from a fresh checkout. The block creates a private `.env` file and
+refuses to overwrite an existing one. Keep the same credentials when restarting with
+existing database and object storage volumes.
 
 ```sh
-doki create-key --org acme --products pdfa,render --rate-per-minute 120 --monthly-pages 5000
-doki revoke-key --prefix <prefix>        # the part after dk_ in the key
+git clone https://github.com/pumarogie/doki.git
+cd doki
 ```
 
-## Codebase
-
-Start with the [architecture guide](docs/architecture.md) for a walkthrough of extraction,
-billing, job recovery and webhook delivery. The three entry points are `doki.main:app`,
-`python -m doki.worker` and the `doki` CLI.
-
-| Test scope | Command | Dependencies |
-| --- | --- | --- |
-| Unit and package boundaries | `uv run pytest -q tests/unit` | Python environment only |
-| Shared services | `uv run pytest -q tests/integration` | Disposable PostgreSQL, Ghostscript, Docker for S3 |
-| Product workflows | `uv run pytest -q tests/e2e` | Disposable PostgreSQL, document tools, Chromium, Docker for SFTP |
-
-## Webhooks
-
-`POST /v1/webhooks {"url": "https://…"}` returns a `whsec_…` secret once. Every finished job sends
-`job.succeeded` / `job.failed` as JSON with `Doki-Signature: t=<ts>,v1=<hmac>`, where
-`hmac = HMAC-SHA256(secret, "<ts>." + raw_body)`. Verify it and reject old timestamps.
-5xx/timeouts are retried; 4xx is final; redirects are never followed.
-
-## Run with Docker
-
 ```sh
-cp .env.example .env   # fill POSTGRES_PASSWORD, DOKI_OWNER_PASSWORD, DOKI_APP_PASSWORD, DOKI_SECRET_KEY
+(
+  umask 077
+  set -C
+  cat > .env <<EOF
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+DOKI_OWNER_PASSWORD=$(openssl rand -hex 24)
+DOKI_APP_PASSWORD=$(openssl rand -hex 24)
+MINIO_ROOT_PASSWORD=$(openssl rand -hex 24)
+DOKI_SECRET_KEY=$(openssl rand -base64 32 | tr '+/' '-_')
+EOF
+)
 docker compose up -d --build
-docker compose exec api doki create-key --org acme --products pdfa,einvoice,render,extract,reports
-curl -H "Authorization: Bearer <key>" -F file=@doc.pdf localhost:8000/v1/pdfa/validate
+curl -fsS --retry 30 --retry-connrefused --retry-delay 2 http://localhost:8000/health
 ```
 
-API docs: http://localhost:8000/docs · Mail catcher: http://localhost:8025
+When the API returns `{"status":"ok"}`, open the [interactive API docs](http://localhost:8000/docs).
+[Mailpit](http://localhost:8025) captures local report emails. If startup stalls,
+check `docker compose ps -a` and `docker compose logs migrate kosit api`.
 
-Set `LLM_PROVIDER=claude` and `ANTHROPIC_API_KEY` for real extraction (default model `claude-sonnet-5`,
-verification pass `claude-haiku-4-5`; override with `EXTRACT_MODEL` / `VERIFY_MODEL`).
+### 2. Create a key and render an invoice
 
-## Develop locally
-
-Needs Python 3.13, uv, Postgres, Ghostscript, veraPDF, Java (KoSIT) and Docker (SFTP tests).
+Keep using the same shell so the following commands can reuse the key. Doki stores only
+its hash. Save the key now if you need it again.
 
 ```sh
-uv sync
+DOKI_URL=http://localhost:8000
+DOKI_KEY=$(docker compose exec -T api doki create-key \
+  --org demo --products render,pdfa,extract)
+
+curl -fsS "$DOKI_URL/v1/render" \
+  -H "Authorization: Bearer $DOKI_KEY" \
+  -H "Content-Type: application/json" \
+  --data '{
+    "engine": "typst",
+    "source": "#let d = json(bytes(sys.inputs.data))\n= Invoice\nInvoice number: #d.number\n\nGross total: #d.total",
+    "data": {"number": "INV-1042", "total": "119.00"},
+    "pdfa": true
+  }' --output invoice.pdf
+```
+
+Open `invoice.pdf` to see the rendered document. Validate the same file with veraPDF.
+
+```sh
+curl -fsS "$DOKI_URL/v1/pdfa/validate" \
+  -H "Authorization: Bearer $DOKI_KEY" \
+  -F file=@invoice.pdf
+```
+
+Check the JSON field `compliant`. A successful HTTP request can still report a
+noncompliant document. Inspect `failed_rules` for details.
+
+### 3. Extract fields in a background job
+
+```sh
+curl -fsS "$DOKI_URL/v1/extract" \
+  -H "Authorization: Bearer $DOKI_KEY" \
+  -F file=@invoice.pdf -F schema=invoice
+```
+
+The API returns HTTP 202 and a job ID, for example `{"job_id":42,"status":"queued"}`.
+Replace `42` with the returned ID and poll until the status is `done` or `failed`.
+
+```sh
+JOB_ID=42
+curl -fsS "$DOKI_URL/v1/jobs/$JOB_ID" -H "Authorization: Bearer $DOKI_KEY"
+```
+
+On success, look for `invoice_number` in `result.fields`. The mock extractor matches
+`Label: value` lines. It should find `INV-1042` on page 1. Missing or low-confidence
+fields appear in `result.uncertain_fields`. If a job stays queued, check
+`docker compose logs worker`.
+
+For model-based extraction, set `LLM_PROVIDER=claude` and `ANTHROPIC_API_KEY` in
+`.env`, then run `docker compose up -d api worker`. This sends submitted PDFs to
+Anthropic and can incur charges. Add `-F verify=true` to request a verification pass.
+
+## API reference
+
+Send `Authorization: Bearer <key>` on every product request. The key must include the
+corresponding product scope. See [OpenAPI](http://localhost:8000/openapi.json) on your
+running instance for request schemas.
+
+| Scope | Endpoints | Behavior |
+| --- | --- | --- |
+| `render` | `POST /v1/render`, `/v1/templates` | Render Typst or HTML with JSON data. Store and reuse named templates. PDF/A output requires Typst. |
+| `pdfa` | `POST /v1/pdfa/convert`, `POST /v1/pdfa/validate` | Convert to PDF/A-2b or 3b and validate with veraPDF. |
+| `einvoice` | `POST /v1/einvoice/validate`, `POST /v1/einvoice/zugferd` | Validate XRechnung or EN 16931 invoices with KoSIT. Combine PDF and CII XML into ZUGFeRD. |
+| `extract` | `POST /v1/extract` | Queue an invoice, delivery note, contract, or custom schema. Maximum 32 MiB and 100 pages. |
+| `reports` | `/v1/schedules`, `POST /v1/schedules/{id}/run` | Schedule reports with cron and an IANA time zone, or run one immediately. SFTP requires a pinned host key. |
+
+Any valid key can read its organization's jobs, files, and usage. Use
+`GET /v1/files/{output_file_id}` to download a job's output and `GET /v1/usage` for
+current UTC month totals by product and operation.
+
+### Keys, quotas, and retries
+
+```sh
+docker compose exec api doki create-key --org acme --products render,reports \
+  --rate-per-minute 120 --monthly-pages 5000
+# To revoke a key, replace the example prefix with its actual prefix.
+# docker compose exec api doki revoke-key --prefix ab12cd34
+```
+
+The prefix is the part between `dk_` and the next underscore. Revoking a key also stops
+its schedules. A rate-limited request returns `429` with `Retry-After`. Exceeding a page
+quota returns `402` on synchronous routes or can fail a background job.
+
+For retryable POSTs, send an `Idempotency-Key` unique to the operation. Retry with the
+same API key and identical request. A completed response is replayed with
+`Idempotent-Replayed: true`. A request still running returns `409`. Reusing the key with
+different input returns `422`. The worker purges keys older than 24 hours.
+
+### Webhooks
+
+Register an HTTPS endpoint with `POST /v1/webhooks` and a JSON body such as
+`{"url":"https://example.com/doki"}`. Save the returned `whsec_…` secret immediately.
+Doki sends `job.succeeded` or `job.failed` events when a job finishes.
+
+1. Parse `Doki-Signature: t=<timestamp>,v1=<hex digest>` and reject stale timestamps.
+2. Compute HMAC-SHA256 with the secret over the timestamp, a literal period, and the
+   **raw request body**. Compare the hex digests in constant time.
+3. Deduplicate deliveries by `Doki-Event-Id` and return a 2xx response.
+
+Doki retries network failures, HTTP 408, 429, and 5xx responses. Other 4xx responses
+are final. Redirects are never followed.
+
+## Development
+
+Use Python 3.13 and uv. Unit tests run without a database or model credentials.
+
+```sh
+uv sync --frozen
+uv run ruff check src tests
+uv run pyright src tests
+uv run pytest -q tests/unit
+```
+
+For native development, install PostgreSQL, Ghostscript, veraPDF and Java. Configure
+the process environment using [.env.example](.env.example). The database owner applies
+migrations and the application connects as `doki_app`. See [role setup](docker/initdb.sh).
+
+```sh
 ./scripts/fetch-kosit.sh
-uv run playwright install chromium
-uv run doki migrate --url postgresql://doki_owner@localhost/doki
-uv run pytest
-uv run uvicorn doki.main:app --reload    # API
-uv run python -m doki.worker             # jobs + schedules
+uv run playwright install --only-shell chromium
+uv run doki migrate --url "$MIGRATE_DATABASE_URL"
+uv run uvicorn doki.main:app --reload
+# In a second terminal with the same environment
+uv run python -m doki.worker
 ```
 
-Database roles: migrations run as `doki_owner`; the app connects as `doki_app` (DML only).
-See `docker/initdb.sh` for the grants.
+**Use a disposable test database.** The integration and end-to-end fixtures drop and
+recreate the public schema. Set `DATABASE_URL` and `TEST_OWNER_DATABASE_URL` to the
+application and owner connections for that same test database before running
+`uv run pytest -q`. Docker powers the MinIO and SFTP tests. Override `TEST_MINIO_IMAGE`
+or `TEST_SFTP_IMAGE` if you need a locally available image or native ARM build.
 
-## Scaling and upgrades
+- [Architecture](docs/architecture.md) covers package boundaries, job recovery and delivery guarantees.
+- [Extraction evaluations](evals/README.md) explains seeded comparisons and confidence calibration.
+- [CI workflow](.github/workflows/ci.yml) builds the test image, runs checks and audits dependencies.
 
-Run migrations once as the owner before starting updated API and worker processes. Migration
-`010_monthly_usage.sql` groups the current UTC month's usage by key, product and operation.
-It blocks usage inserts during the backfill, so schedule a quiet window on large installations.
-The insert trigger keeps totals in the same transaction as each charge, including charges from
-older processes. Treat usage events as append-only. Correcting current-month rows manually
-requires rebuilding the affected totals. Retention removes prior months from the summary only.
+### Adding a product
 
-API and worker replicas need the same PostgreSQL database, blob storage and `DOKI_SECRET_KEY`.
-Use shared storage across hosts. Each worker processes one job at a time. Monitor
-`doki_jobs_queued` and `doki_job_seconds` as you add workers. Budget database connections and
-rendering processes per replica.
+1. Put document processing in `src/doki/documents/` and external service calls in `src/doki/integrations/`.
+2. Add the scope to `src/doki/billing/keys.py` and update the database constraint in a new migration.
+3. Guard the router in `src/doki/api/` with `require_product` and mount it in `src/doki/main.py`.
+4. Register background handlers and retry budgets in `worker.register_handlers`.
+5. Test product access, organization isolation, quotas, and failure responses.
 
-Workers can reclaim a job after ten minutes if it has attempts left. Otherwise it fails. Only its current attempt can update the result
-and queue webhook deliveries. External work such as sending email can still repeat after
-a timeout or crash. Deduplicate webhook retries by `Doki-Event-Id`.
+## Operations
 
-POSTs with an `Idempotency-Key` buffer the request for hashing. The body limit is twice
-`MAX_UPLOAD_BYTES` plus 1 MiB for multipart overhead (101 MiB by default). Larger requests
-return 413. Individual file limits still apply.
-
-## Extraction quality
-
-`doki eval-extract --cases 50` renders 50 synthetic German/English invoices (varied layouts, date and
-amount formats, missing fields) and reports per-field accuracy plus confidence calibration (ECE).
-The default mock provider only checks the harness; set `LLM_PROVIDER=claude` for a real (paid) run and
-gate with `--min-accuracy 0.95`. See the [evaluation guide](evals/README.md) for reproducible comparisons.
-
-## CI
-
-Use a disposable test database. The test session drops and recreates its public schema.
-Set `TEST_MINIO_IMAGE` to an available MinIO image if the default test image is inaccessible.
-Set `TEST_SFTP_IMAGE` to a native build of `atmoz/sftp` on ARM hosts where the default
-image is unavailable. Build it from the upstream repository with
-`docker build -f Dockerfile-alpine -t doki-test-sftp:local .` and set `TEST_SFTP_IMAGE=doki-test-sftp:local`.
-
-`.github/workflows/ci.yml` runs ruff + pyright, then builds `docker build --target test` (the runtime image plus
-dev dependencies and tests) and runs pytest against a Postgres service prepared by `docker/initdb.sh`
-(`DOKI_DB=doki_test`). Reproduce locally:
-
-```sh
-docker build --target test -t doki:test .
-# start postgres:17, run docker/initdb.sh against it, then:
-docker run --rm -e DATABASE_URL=postgresql://doki_app:…@host/doki_test \
-  -e TEST_OWNER_DATABASE_URL=postgresql://doki_owner:…@host/doki_test doki:test
-```
-
-## Adding a product
-
-1. Put document processing in `src/doki/documents/` and external service calls in `integrations/`.
-2. Add the product to `billing/keys.py` and update the database constraint in a new migration.
-3. Guard the router in `api/<name>.py` with `require_product` and mount it in `main.py`.
-4. For background work, enqueue a job and register its handler and retry budget in
-   `worker.register_handlers`. Keep HTTP dependencies out of the handler.
-5. Test product access, organization isolation, quota handling and failure responses.
+- Run migrations once before upgrading the API and worker. [Migration 010](migrations/010_monthly_usage.sql)
+  blocks usage inserts while backfilling the current UTC month. Schedule a quiet window
+  on large installations. Treat usage events as append-only.
+- Share PostgreSQL, blob storage, and `DOKI_SECRET_KEY` across replicas. Each worker
+  handles one job at a time. Monitor `doki_jobs_queued` and `doki_job_seconds` when scaling.
+- Workers can reclaim jobs after ten minutes. A crash can repeat an external delivery.
+  See [failure boundaries](docs/architecture.md#failure-boundaries).
+- Requests with an idempotency key buffer up to twice `MAX_UPLOAD_BYTES` plus 1 MiB
+  (101 MiB by default). Individual upload limits still apply. Larger requests return `413`.
+- Stop the local stack with `docker compose down`. Keep the volumes to retain your data.
