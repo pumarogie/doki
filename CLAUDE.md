@@ -1,7 +1,7 @@
 # doki — agent rules
 
-One core document engine (`src/doki/core/`, no HTTP) + one thin router per product
-(`src/doki/products/`). Postgres is state + job queue. See README for layout and run steps.
+One core document engine (`src/doki/documents/`, no HTTP) + one thin router per product
+(`src/doki/api/`). Postgres is state + job queue. See docs/architecture.md for boundaries and README.md for run steps.
 
 ## Done = all four green (run before claiming done or committing)
 
@@ -18,7 +18,7 @@ Compose must keep `target: runtime`.
 
 ## Database (psycopg 3)
 
-- Rows are dicts via the typed pool in `db.py`. Never build another pool or call `psycopg.connect` untyped.
+- Rows are dicts via the typed pool in `infrastructure/db.py`. Never build another pool or call `psycopg.connect` untyped.
 - `fetchone()` returns `Optional`. Never write `.fetchone()["x"]`. Use `db.one(conn, sql, params)` when a row
   must exist (INSERT … RETURNING, lookups by FK); otherwise check `is None` and raise `HTTPException(404)`.
 - Query arguments must be `LiteralString`, `bytes` or `psycopg.sql`. No f-strings with user data — only constant
@@ -40,17 +40,17 @@ Compose must keep `target: runtime`.
 - Every authenticated route goes through `auth._principal` (rate limit) and bills via `record_usage`
   (sync) or `charge` (jobs; `QuotaExceeded` → `PermanentError`). Queued work calls `check_quota` before enqueueing.
 - Validate at the boundary: size caps, magic bytes (`uploads.read_pdf` also checks the PDF parses), pydantic
-  constraints. Heavy/slow work → `jobs.enqueue` + `@jobs.handler`, not in the request.
+  constraints. Heavy/slow work → `jobs.queue.enqueue` + `worker.register_handlers`, not in the request.
 
 ## External tools & untrusted input
 
 - Exit code 0 does not mean success (Ghostscript turns garbage into an empty PDF). Validate outputs and inputs.
-- Run tools via `core/tools.run` (arg list, timeout). Customer code (Typst/HTML templates) runs sandboxed:
+- Run tools via `documents.tools.run` (arg list, timeout). Customer code (Typst/HTML templates) runs sandboxed:
   own process + timeout, empty root, no JS, no network.
 - Network targets from customers: block private/loopback (`deliver.check_public_host`), pin SSH host keys and
   compare them before sending credentials. Library "generic" errors (e.g. paramiko `SSHException`) can hide
   permanent failures — classify explicitly: `DeliveryError`/`PermanentError` = no retry, everything else retries.
-- Customer secrets are Fernet-encrypted (`core/secrets.py`) and never returned by the API.
+- Customer secrets are Fernet-encrypted (`infrastructure/secrets.py`) and never returned by the API.
 
 ## Python typing & lint gotchas seen here
 
@@ -60,7 +60,7 @@ Compose must keep `target: runtime`.
 - Variables assigned only inside a loop must be initialised before it if used after.
 - Use `re.IGNORECASE` not `re.I`.
 
-## LLM (`core/llm.py` is the only module that calls a model)
+## LLM (`integrations/llm.py` is the only module that calls a model)
 
 - Default `LLM_PROVIDER=mock`; tests always run mock. A real call costs money — ask before running one.
 - Structured output via `output_config.format` json_schema; handle `refusal`/`max_tokens` stop reasons;

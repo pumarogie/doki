@@ -18,6 +18,18 @@ doki create-key --org acme --products pdfa,render --rate-per-minute 120 --monthl
 doki revoke-key --prefix <prefix>        # the part after dk_ in the key
 ```
 
+## Codebase
+
+Start with the [architecture guide](docs/architecture.md) for a walkthrough of extraction,
+billing, job recovery and webhook delivery. The three entry points are `doki.main:app`,
+`python -m doki.worker` and the `doki` CLI.
+
+| Test scope | Command | Dependencies |
+| --- | --- | --- |
+| Unit and package boundaries | `uv run pytest -q tests/unit` | Python environment only |
+| Shared services | `uv run pytest -q tests/integration` | Disposable PostgreSQL, Ghostscript, Docker for S3 |
+| Product workflows | `uv run pytest -q tests/e2e` | Disposable PostgreSQL, document tools, Chromium, Docker for SFTP |
+
 ## Webhooks
 
 `POST /v1/webhooks {"url": "https://…"}` returns a `whsec_…` secret once. Every finished job sends
@@ -70,7 +82,7 @@ Use shared storage across hosts. Each worker processes one job at a time. Monito
 `doki_jobs_queued` and `doki_job_seconds` as you add workers. Budget database connections and
 rendering processes per replica.
 
-Workers can reclaim a job after ten minutes. Only its current attempt can update the result
+Workers can reclaim a job after ten minutes if it has attempts left. Otherwise it fails. Only its current attempt can update the result
 and queue webhook deliveries. External work such as sending email can still repeat after
 a timeout or crash. Deduplicate webhook retries by `Doki-Event-Id`.
 
@@ -83,7 +95,7 @@ return 413. Individual file limits still apply.
 `doki eval-extract --cases 50` renders 50 synthetic German/English invoices (varied layouts, date and
 amount formats, missing fields) and reports per-field accuracy plus confidence calibration (ECE).
 The default mock provider only checks the harness; set `LLM_PROVIDER=claude` for a real (paid) run and
-gate with `--min-accuracy 0.95`.
+gate with `--min-accuracy 0.95`. See the [evaluation guide](evals/README.md) for reproducible comparisons.
 
 ## CI
 
@@ -106,6 +118,9 @@ docker run --rm -e DATABASE_URL=postgresql://doki_app:…@host/doki_test \
 
 ## Adding a product
 
-Write `src/doki/products/<name>.py` with an `APIRouter` guarded by `require_product("<name>")`,
-add the name to `auth.PRODUCTS` and the `api_key_product` check constraint (new migration),
-and `include_router` it in `main.py`. Background work: register a handler with `@jobs.handler(...)`.
+1. Put document processing in `src/doki/documents/` and external service calls in `integrations/`.
+2. Add the product to `billing/keys.py` and update the database constraint in a new migration.
+3. Guard the router in `api/<name>.py` with `require_product` and mount it in `main.py`.
+4. For background work, enqueue a job and register its handler and retry budget in
+   `worker.register_handlers`. Keep HTTP dependencies out of the handler.
+5. Test product access, organization isolation, quota handling and failure responses.
