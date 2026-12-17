@@ -12,7 +12,7 @@ from pypdf import PdfReader
 from doki.documents import pdfa
 from doki.documents.tools import ToolError, run
 
-KOSIT_DIR = Path(os.environ.get("KOSIT_DIR", Path(__file__).resolve().parents[3] / "vendor" / "kosit"))
+KOSIT_DIR = Path(os.environ.get("KOSIT_DIR", Path(__file__).resolve().parents[3] / "vendor" / "kosit")).resolve()
 JAVA = os.environ.get("JAVA_BIN", "java")
 
 # Attachment names used by ZUGFeRD 1/2, Factur-X and XRechnung-in-PDF.
