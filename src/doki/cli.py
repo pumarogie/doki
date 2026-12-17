@@ -2,8 +2,8 @@ import argparse
 import json
 import os
 
-from doki import db
-from doki.auth import PRODUCTS, create_key, revoke_key
+from doki.billing.keys import PRODUCTS, create_key, revoke_key
+from doki.infrastructure import db
 
 
 def main() -> None:
@@ -29,7 +29,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.cmd == "eval-extract":
-        from doki import evaluation
+        from doki.evals import extraction as evaluation
 
         report = evaluation.run(args.cases, args.seed)
         print(json.dumps(report, indent=2))
@@ -38,7 +38,7 @@ def main() -> None:
         return
 
     if args.cmd == "ensure-bucket":
-        from doki.core import blobs
+        from doki.integrations import blobs
 
         store = blobs.store
         if isinstance(store, blobs.S3Blobs):
@@ -61,8 +61,8 @@ def main() -> None:
         if args.cmd == "trace":
             from pathlib import Path
 
-            from doki.auth import trace
-            from doki.core import watermark
+            from doki.billing.usage import trace
+            from doki.documents import watermark
 
             trace_id = watermark.read(Path(args.pdf).read_bytes())
             print(json.dumps({"trace_id": trace_id, "usage": trace(trace_id) if trace_id else None}, default=str, indent=2))

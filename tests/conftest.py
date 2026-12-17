@@ -12,15 +12,13 @@ OWNER_URL = os.environ.setdefault("TEST_OWNER_DATABASE_URL", "postgresql://doki_
 
 import psycopg
 import pytest
-from fastapi.testclient import TestClient
 
-from doki import db
-from doki.auth import create_key
-from doki.db import one
-from doki.main import app
+from doki.billing.keys import create_key
+from doki.infrastructure import db
+from doki.infrastructure.db import one
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="session")
 def fresh_schema():
     with psycopg.connect(OWNER_URL, autocommit=True) as conn:
         conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT USAGE ON SCHEMA public TO doki_app")
@@ -30,6 +28,12 @@ def fresh_schema():
 
 @pytest.fixture(scope="session")
 def client(fresh_schema):
+    from fastapi.testclient import TestClient
+
+    from doki.main import app
+    from doki.worker import register_handlers
+
+    register_handlers()
     with TestClient(app) as c:
         yield c
 
